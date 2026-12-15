@@ -1,0 +1,85 @@
+#cloud-config
+# zitadel-ha node ${name}. First boot only: install zitadel-sync, which
+# runs zitadel-ops every minute; that script does everything else. The
+# script is fetched once and kept: the node never changes what it runs
+# (README "Immutable nodes"). No SSH unless debug_ssh is on.
+package_update: true
+package_upgrade: true
+packages:
+  - ca-certificates
+  - curl
+  - jq
+  - nftables
+
+write_files:
+  - path: /usr/local/sbin/zitadel-sync
+    permissions: "0700"
+    content: |
+      #!/bin/bash
+      # Runs the node's zitadel-ops, fetched once from the metadata
+      # (Scaleway serves user_data only to privileged source ports, hence
+      # root) and kept with the other boot keys.
+      set -euo pipefail
+      umask 077
+      boot=/var/lib/zitadel-ha/boot
+      install -d -m 0700 "$boot"
+      if [ ! -s "$boot/zitadel-ops" ]; then
+        # It travels in boot-scripts (gzipped, base64 JSON); jq comes with
+        # the packages above: until then, wait for the next run.
+        command -v jq >/dev/null || exit 0
+        curl -sf --local-port 1-1023 "$${ZITADEL_HA_MD_URL:-http://169.254.42.42/user_data}/boot-scripts" |
+          base64 -d | gunzip | jq -j '.["zitadel-ops"] // empty' > "$boot/.zitadel-ops" &&
+          [ -s "$boot/.zitadel-ops" ] && mv "$boot/.zitadel-ops" "$boot/zitadel-ops"
+      fi
+      [ -s "$boot/zitadel-ops" ] && exec bash "$boot/zitadel-ops"
+  - path: /etc/systemd/system/zitadel-sync.service
+    content: |
+      [Unit]
+      Description=Converge this zitadel-ha node to its instance metadata
+      After=network-online.target
+      Wants=network-online.target
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/sbin/zitadel-sync
+      TimeoutStartSec=30min
+  - path: /etc/systemd/system/zitadel-sync.timer
+    content: |
+      [Unit]
+      Description=zitadel-sync every minute
+      [Timer]
+      OnBootSec=20s
+      OnUnitInactiveSec=1min
+      [Install]
+      WantedBy=timers.target
+%{ if debug_ssh.enabled ~}
+
+users:
+  - default
+  - name: debug
+    groups: [sudo]
+    shell: /bin/bash
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    ssh_authorized_keys:
+      - ${debug_ssh.public_key}
+%{ endif ~}
+
+runcmd:
+%{ if !debug_ssh.enabled ~}
+  - DEBIAN_FRONTEND=noninteractive apt-get purge -y openssh-server
+%{ endif ~}
+  - systemctl daemon-reload
+  # package_upgrade can install a kernel newer than the image's (2026-12-13:
+  # Scaleway's Debian 13 booted 6.12.117, first boot installed 6.12.121 from
+  # -security), and the node would serve on the old one until its reboot
+  # gate day, NodeRebootRequired pending meanwhile. Then the timer is only
+  # enabled, and power_state below reboots once cloud-init is done: the
+  # node's first zitadel-sync runs on the kernel it will keep. /run is a
+  # tmpfs, so the second boot has no flag and starts the timer as usual.
+  - if [ -f /run/reboot-required ]; then systemctl enable zitadel-sync.timer; else systemctl enable --now zitadel-sync.timer; fi
+
+# Waits for cloud-init to finish (its semaphores written: nothing reruns on
+# the second boot), and only when the upgrade above asked for it.
+power_state:
+  mode: reboot
+  message: first boot upgraded the kernel, rebooting before zitadel-sync starts
+  condition: test -f /run/reboot-required

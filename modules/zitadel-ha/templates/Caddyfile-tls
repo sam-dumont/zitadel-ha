@@ -1,0 +1,115 @@
+# The HTTPS sites of ${name} (zitadel-ha), imported by the Caddyfile once
+# /etc/zitadel/tls holds a certificate.
+
+${domain}:8443 {
+	tls /tls/tls.crt /tls/tls.key
+
+	# The access log (status, method, host, path, client address, user
+	# agent). Never the query string (OIDC codes, state, login hints),
+	# cookies, tokens or bodies.
+	log {
+		output stdout
+		format filter {
+			wrap json
+			request>uri regexp \?.*$ ""
+			request>headers>Referer regexp \?.*$ ""
+			request>headers>Cookie delete
+			request>headers>Authorization delete
+			request>headers>X-Zitadel-Login-Client delete
+			resp_headers delete
+			request>tls delete
+		}
+	}
+
+	# /debug (readiness, metrics) stays on the box: outside checks read the
+	# X-Zitadel-*-Upstream headers instead (served by this node's own
+	# ZITADEL and login UI, not the peer's).
+	handle /debug/* {
+		respond 404
+	}
+
+	# The login app proxies some paths to ZITADEL's API itself (meant for a
+	# login on another domain than the API's): through it, a request would
+	# reach the API without passing the admin allowlist below. Never served
+	# here: the API's own public paths answer at the root. And no encoded
+	# separator or backslash in a login path: Caddy matches the decoded path,
+	# the app may decode differently (test/run.sh, login-bypass).
+	@login_proxy path_regexp ^/(?i:ui)/+(?i:v2)/+(?i:login)/+(?i:assets|oauth|oidc|saml|\.well-known|idps)(/|$)
+	@login_raw {
+		path_regexp ^/(?i:ui)/+(?i:v2)/+(?i:login)
+		expression `{http.request.uri}.matches("^[^?]*(%|\\\\)")`
+	}
+	handle @login_proxy {
+		log_append login_proxy_refused 1
+		respond 404
+	}
+	handle @login_raw {
+		log_append login_proxy_refused 1
+		respond 404
+	}
+
+	handle /ui/v2/login* {
+		reverse_proxy 127.0.0.1:3000 ${peer_wg}:3000 {
+			lb_policy first
+			lb_try_duration 5s
+			lb_try_interval 250ms
+			fail_duration 10s
+			health_uri /ui/v2/login/healthy
+			health_interval 2s
+			health_timeout 2s
+			header_down X-Zitadel-Login-Upstream {http.reverse_proxy.upstream.hostport}
+		}
+	}
+
+	# Everything but the login flow only from the admin allowlist:
+	# zitadel-ops writes @refused (the public paths, the allowed addresses
+	# and the DNS names it resolved) into this file.
+	handle {
+		import /etc/caddy/admin-allow.caddy
+		log_append @refused admin_refused 1
+		log_append @refused_write admin_refused 1
+		respond @refused 403
+		respond @refused_write 403
+		import api
+	}
+}
+
+# This node by its own name (zitadel-a.<domain>, in this node's
+# certificate): what an outside check of one node needs (Gatus), answered by
+# this node's own ZITADEL and login UI only, as the domain. A dead local
+# upstream is a 502 here, never the peer's answer. Everything else: 404.
+${node_host}:8443 {
+	tls /tls/tls.crt /tls/tls.key
+	@api path /.well-known/openid-configuration /oauth/v2/keys
+	handle @api {
+		reverse_proxy h2c://127.0.0.1:8080 {
+			header_up Host ${domain}
+			# ZITADEL picks its instance from X-Forwarded-Host when set
+			# (Caddy sets it to this node's name): the domain, or a 404.
+			header_up X-Forwarded-Host ${domain}
+		}
+	}
+	handle /ui/v2/login/loginname {
+		reverse_proxy 127.0.0.1:3000 {
+			header_up Host ${domain}
+			# ZITADEL picks its instance from X-Forwarded-Host when set
+			# (Caddy sets it to this node's name): the domain, or a 404.
+			header_up X-Forwarded-Host ${domain}
+		}
+	}
+	handle {
+		respond 404
+	}
+}
+
+%{ for r in repos ~}
+
+# pgBackRest repo ${r.index} (${r.name}): pgBackRest speaks HTTPS only, the
+# repo plain HTTP on a private network. Loopback only; the request keeps its
+# Host, so the S3 signature still matches.
+:${r.host_port} {
+	bind 127.0.0.1
+	tls /tls/tls.crt /tls/tls.key
+	reverse_proxy http://${r.upstream}
+}
+%{ endfor ~}

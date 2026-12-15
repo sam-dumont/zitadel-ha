@@ -1,0 +1,131 @@
+# Patroni on ${name} (zitadel-ha): /etc/patroni/zitadel.yml, written once at
+# the node's first boot (immutable nodes: a change is a node replacement).
+scope: ${scope}
+namespace: /patroni/
+name: ${name}
+
+restapi:
+  listen: ${wg}:8008
+  connect_address: ${wg}:8008
+  # Writes (switchover, restart, reload) need this; reads (health) don't.
+  authentication:
+    username: patroni
+    password: ${patroni_rest}
+
+etcd3:
+  hosts: ${etcd_hosts}
+  protocol: https
+  use_proxies: true
+  cacert: /etc/etcd-tls/ca.crt
+  cert: /etc/etcd-tls/client.crt
+  key: /etc/etcd-tls/client.key
+
+bootstrap:
+  dcs:
+    ttl: 30
+    loop_wait: 10
+    retry_timeout: 10
+    maximum_lag_on_failover: 1048576
+    # Synchronous, not strict: a commit waits for the other node while it's
+    # there, and the leader goes on alone when it isn't.
+    synchronous_mode: true
+    synchronous_mode_strict: false
+    # etcd without quorum: the leader keeps writing as long as the other
+    # Patroni confirms it over the REST API.
+    failsafe_mode: true
+    postgresql:
+      use_pg_rewind: true
+      use_slots: true
+      parameters:
+        wal_level: replica
+        hot_standby: "on"
+        wal_log_hints: "on"
+        max_connections: 100
+        max_wal_senders: 5
+        max_replication_slots: 5
+        wal_keep_size: 512MB
+        password_encryption: scram-sha-256
+%{ if restore ~}
+  # db.generation > 1: the database comes back from pgBackRest (the first
+  # repo that has a backup), replayed to the end of the archived WAL.
+  method: pgbackrest
+  pgbackrest:
+    command: /usr/local/sbin/zitadel-pg-restore
+    keep_existing_recoveryconf: true
+    no_params: true
+    recovery_conf:
+      recovery_target_timeline: latest
+      restore_command: pgbackrest --stanza=${stanza} archive-get %f "%p"
+%{ endif ~}
+  initdb:
+    - encoding: UTF8
+    - data-checksums
+    - locale: C.UTF-8
+  # The zitadel and zitadel_audit roles and databases (idempotent: it also
+  # runs after a restore).
+  post_bootstrap: /usr/local/sbin/zitadel-pg-bootstrap
+
+postgresql:
+  listen: 127.0.0.1,${wg}:5432
+  connect_address: ${wg}:5432
+  data_dir: /var/lib/postgresql/17/zitadel
+  bin_dir: /usr/lib/postgresql/17/bin
+  pgpass: /var/lib/postgresql/.pgpass-patroni
+  # Local, not DCS: a change here applies at the next reload.
+  parameters:
+    shared_buffers: ${shared_buffers}
+    effective_cache_size: ${effective_cache_size}
+    work_mem: 4MB
+    # WAL to every pgBackRest repo (async, spooled); a segment at least every
+    # 5 minutes, so an idle database still shows archiving works.
+    archive_mode: "on"
+    archive_command: pgbackrest --stanza=${stanza} archive-push %p
+    archive_timeout: 300
+  recovery_conf:
+    restore_command: pgbackrest --stanza=${stanza} archive-get %f "%p"
+  # A promotion starts a new timeline, and WAL the old leader never pushed
+  # (only the leader archives: archive_mode is "on", not "always") is a gap
+  # in the archive. The callback only leaves a mark; zitadel-ops takes a
+  # backup from the new leader at its next run, so the newest state is
+  # restorable again without that WAL.
+  callbacks:
+    on_role_change: /usr/local/sbin/zitadel-role-change
+  # A new replica (a rebuilt node) restores from the backups first, which
+  # spares the leader; a full copy from the leader if there's no backup yet.
+  create_replica_methods:
+    - pgbackrest
+    - basebackup
+  pgbackrest:
+    command: /usr/bin/pgbackrest --stanza=${stanza} --delta --type=standby restore
+    keep_data: true
+    no_params: true
+  basebackup:
+    - checkpoint: fast
+  authentication:
+    superuser:
+      username: postgres
+      password: ${pg_superuser}
+    replication:
+      username: replicator
+      password: ${pg_replication}
+    rewind:
+      username: rewinder
+      password: ${pg_rewind}
+  pg_hba:
+    - local all postgres peer
+    - local all all scram-sha-256
+    - host all all 127.0.0.1/32 scram-sha-256
+    # Patroni's own replica checks (get_replica_timeline) dial "localhost"
+    # as replicator: without this line every check failed, every few
+    # seconds, on the replica (2026-12-11).
+    - host replication replicator 127.0.0.1/32 scram-sha-256
+    - host replication replicator ${peer_wg}/32 scram-sha-256
+    - host replication replicator ${wg}/32 scram-sha-256
+    - host all all ${peer_wg}/32 scram-sha-256
+    - host all all ${wg}/32 scram-sha-256
+
+tags:
+  nofailover: false
+  noloadbalance: false
+  clonefrom: false
+  nosync: false

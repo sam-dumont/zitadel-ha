@@ -1,0 +1,16 @@
+test/out/
+.terraform/
+*.tfstate*
+*.plan
+*.tfvars
+*.tfvars.json
+*.tfplan
+*.pem
+*.key
+*.pat
+.env
+.env.*
+crash*.log
+.terraformrc
+terraform.rc
+.DS_Store

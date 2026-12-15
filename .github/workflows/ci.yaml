@@ -1,0 +1,46 @@
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+  # The Docker lab runs only on manual dispatch.
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: 1.14.1
+      - run: terraform fmt -check -recursive
+      - name: validate
+        run: |
+          for d in modules/zitadel-ha examples/standalone; do
+            terraform -chdir=$d init -backend=false -input=false
+            terraform -chdir=$d validate
+          done
+      - run: test/scope-guard.sh
+      - name: shellcheck
+        run: shellcheck -x -S warning modules/zitadel-ha/templates/*.sh test/*.sh
+  lab:
+    # The Docker lab (test/run.sh, test/README.md): the nodes' own scripts
+    # in systemd containers, every scenario.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    needs: lint
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: 1.14.1
+          terraform_wrapper: false
+      - run: sudo apt-get install -y wireguard-tools && pip install pyyaml
+      - run: test/run.sh

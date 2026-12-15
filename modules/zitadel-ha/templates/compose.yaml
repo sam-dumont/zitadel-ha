@@ -1,0 +1,99 @@
+# ZITADEL on a zitadel-ha node: /etc/zitadel/compose.yaml, project "zitadel".
+#
+# Host network for all three: no Docker bridge (daemon.json "bridge": "none"),
+# so the box's only private IPv4 is its WireGuard address, which ZITADEL
+# takes for its ID generator's machine number (the low 16 bits of the private
+# IPv4): two nodes with the same number would make colliding IDs.
+#
+# No capabilities in any container: none can bind a privileged port, so none
+# can read the instance's user_data (the metadata server serves it only to
+# privileged source ports). The host also enforces that boundary in
+# nftables. Secrets come from root-only env files.
+# Images come from /etc/zitadel/images.env (the runtime release), so a new
+# release never rewrites this file.
+name: zitadel
+
+x-hardening: &hardening
+  network_mode: host
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  read_only: true
+  restart: unless-stopped
+  logging:
+    driver: journald
+    options: {tag: "{{.Name}}"}
+
+x-zitadel: &zitadel
+  <<: *hardening
+  image: $${ZITADEL_IMAGE:?}
+  env_file: /etc/zitadel/zitadel.env
+  # Root without capabilities: setup writes the login client's token into
+  # the root-owned bind mount.
+  user: "0"
+  tmpfs: [/tmp]
+  volumes:
+    - /var/lib/zitadel/bootstrap:/bootstrap
+
+services:
+  zitadel:
+    <<: *zitadel
+    command: start --masterkeyFromEnv
+    mem_limit: 768m
+    healthcheck:
+      test: ["CMD", "/app/zitadel", "ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 60s
+
+  # Run by zitadel-ops on the Patroni leader only: init once ever, setup once
+  # per version, before any node starts that version.
+  zitadel-init:
+    <<: *zitadel
+    profiles: [bootstrap]
+    command: init
+    restart: "no"
+  zitadel-setup:
+    <<: *zitadel
+    profiles: [bootstrap]
+    command: setup --masterkeyFromEnv
+    restart: "no"
+
+  login:
+    <<: *hardening
+    image: $${LOGIN_IMAGE:?}
+    user: "0"
+    # The login UI leaked memory in some releases: a cap and a restart beat
+    # an OOM-killed node.
+    mem_limit: 384m
+    tmpfs: [/tmp, "/app/apps/login/.next/cache"]
+    environment:
+      # On every address: the other node's Caddy falls back to it over
+      # WireGuard (nftables lets only that node in).
+      HOSTNAME: 0.0.0.0
+      PORT: "3000"
+      ZITADEL_API_URL: http://127.0.0.1:8081
+      NEXT_PUBLIC_BASE_PATH: /ui/v2/login
+      ZITADEL_SERVICE_USER_TOKEN_FILE: /bootstrap/login-client.pat
+      CUSTOM_REQUEST_HEADERS: Host:${domain},X-Forwarded-Proto:https
+    env_file: /etc/zitadel/login.env
+    volumes:
+      - /var/lib/zitadel/bootstrap:/bootstrap:ro
+
+  caddy:
+    <<: *hardening
+    image: $${CADDY_IMAGE:?}
+    mem_limit: 128m
+    tmpfs: [/config]
+    volumes:
+      # A directory, not files: the converge replaces files (new inodes),
+      # which a file bind mount wouldn't see.
+      - /etc/zitadel/caddy:/etc/caddy:ro
+      - /etc/zitadel/tls:/tls:ro
+      # The ACME HTTP-01 tokens lego writes (zitadel-acme), served on port 80.
+      - /var/lib/zitadel-acme/webroot:/acme:ro
+      - /run/zitadel/caddy-admin:/run/caddy-admin
+      - caddy-data:/data
+
+volumes:
+  caddy-data:

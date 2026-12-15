@@ -1,0 +1,75 @@
+# Caddy on ${name} (zitadel-ha). TLS from /etc/zitadel/tls (zitadel-acme
+# renews it, or the module's static certificate); no ACME in Caddy. The
+# HTTPS sites are in tls/sites.caddy, put there once a certificate exists:
+# until then Caddy serves only port 80 (the ACME challenges) and the login
+# UI's loopback. Reloaded through its admin socket (root on the host only)
+# when the certificate or the admin allowlist changes.
+{
+	admin unix//run/caddy-admin/admin.sock
+	auto_https off
+	# Probes that dial a node by address (no SNI) still get the right cert.
+	default_sni ${domain}
+	servers {
+		protocols h1 h2 h2c
+	}
+}
+
+# Both nodes' upstreams, this node's first: a broken local ZITADEL or login
+# UI (a failed upgrade, a crash loop) is bypassed through the other node over
+# WireGuard. DNS failover only has to cover a dead node.
+(api) {
+	reverse_proxy h2c://127.0.0.1:8080 h2c://${peer_wg}:8080 {
+		lb_policy first
+		lb_try_duration 5s
+		lb_try_interval 250ms
+		fail_duration 10s
+		health_uri /debug/ready
+		health_interval 2s
+		health_timeout 2s
+		# Which upstream answered: the roll and the reboot gate check that a
+		# node serves from its own ZITADEL, not through its peer.
+		header_down X-Zitadel-Upstream {http.reverse_proxy.upstream.hostport}
+	}
+}
+
+# Port 80 (nftables redirects it here: no container binds a privileged
+# port). The HTTP-01 challenges, from the webroot lego writes to. Both nodes
+# answer the domain, so Let's Encrypt may ask either one for the other's
+# token: a token that isn't here goes to the peer over WireGuard, marked, and
+# a marked request is answered from here only (a 404, never another hop).
+# Everything else goes to HTTPS.
+:8880 {
+	@challenge path /.well-known/acme-challenge/*
+	handle @challenge {
+		@here file {
+			root /acme
+		}
+		handle @here {
+			file_server {
+				root /acme
+			}
+		}
+		@forwarded header X-Zitadel-Acme-Forwarded 1
+		handle @forwarded {
+			respond 404
+		}
+		handle {
+			reverse_proxy http://${peer_wg}:8880 {
+				header_up X-Zitadel-Acme-Forwarded 1
+			}
+		}
+	}
+	handle {
+		redir https://{host}{uri} 308
+	}
+}
+
+# The login UI's way to the API: the same two upstreams, so a login UI whose
+# local API is down keeps working. Loopback only.
+:8081 {
+	bind 127.0.0.1
+	import api
+}
+
+# The HTTPS sites, once this node has a certificate (zitadel-ops, zitadel-acme).
+import /etc/caddy/tls/*.caddy
