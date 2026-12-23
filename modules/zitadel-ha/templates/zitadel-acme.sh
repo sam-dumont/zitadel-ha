@@ -69,8 +69,9 @@ if [ -n "$store" ] && [ ! -s "$data/certificates/$domain.crt" ]; then
       rm -f "$data/store-unreachable"
       install -d -m 0700 "$tmp/r"
       if crypt -d -in "$tmp/saved.enc" -out "$tmp/saved.tar" 2>/dev/null &&
-         ! tar -tf "$tmp/saved.tar" | grep -qvE '^(accounts|certificates)(/[^/]+)*/?$' &&
-         ! tar -tf "$tmp/saved.tar" | grep -qF '..' &&
+         names=$(tar -tf "$tmp/saved.tar") &&
+         ! grep -qvE '^(accounts|certificates)(/[^/]+)*/?$' <<<"$names" &&
+         ! grep -qF '..' <<<"$names" &&
          tar -C "$tmp/r" --no-same-owner -xf "$tmp/saved.tar"; then
         if usable "$tmp/r"; then
           cp -a "$tmp/r/accounts" "$tmp/r/certificates" "$data/"
