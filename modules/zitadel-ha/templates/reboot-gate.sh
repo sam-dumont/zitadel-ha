@@ -22,7 +22,10 @@ need=
 # (.pkgs may be missing: under set -e a failed substitution would end the
 # script silently.)
 [ -f /run/reboot-required ] && need="kernel or package ($(cat /run/reboot-required.pkgs 2>/dev/null | tr '\n' ' ' || true))"
-if needrestart -b -r l 2>/dev/null | grep -qE '^NEEDRESTART-SVC: (patroni-zitadel|etcd|docker|containerd)'; then
+# Read whole, then searched: under pipefail a grep -q that leaves early
+# reads as "no match", and the reboot would wait for the next gate day.
+svcs=$(needrestart -b -r l 2>/dev/null || true)
+if grep -qE '^NEEDRESTART-SVC: (patroni-zitadel|etcd|docker|containerd)' <<<"$svcs"; then
   need="${need:+$need, }a cluster service's libraries"
 fi
 [ -n "$need" ] || exit 0

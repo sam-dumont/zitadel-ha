@@ -135,15 +135,23 @@ cmp -s "$tmp/pin" /etc/apt/preferences.d/zitadel-ha || install -m 0644 "$tmp/pin
 # running member the new binary waits for the next restart (the reboot
 # gate). A failed pull keeps what is there (Debian's on a new node: same
 # minor, it serves) and retries next run.
+# is_etcd <binary> <version>. The output is read whole before grep sees it:
+# piped, grep -q leaves at the first line, etcd dies of SIGPIPE on the next
+# and pipefail calls the right version a wrong one (nodes reinstalled the
+# same etcd about a hundred times a day).
+is_etcd() {
+  local out
+  out=$("$1" --version 2>/dev/null) && grep -qx "etcd Version: $2" <<<"$out"
+}
 ei=$(j etcd_image)
 if [ -n "$ei" ]; then
   ev=$(sed -n 's/.*:v\([0-9][0-9.]*\)@sha256:.*/\1/p' <<<"$ei")
-  if [ -n "$ev" ] && ! /usr/bin/etcd --version 2>/dev/null | grep -qx "etcd Version: $ev"; then
+  if [ -n "$ev" ] && ! is_etcd /usr/bin/etcd "$ev"; then
     if docker pull -q "$ei" >/dev/null 2>"$tmp/epull" && cid=$(docker create "$ei" 2>/dev/null); then
       ok=1
       for b in etcd etcdctl; do docker cp "$cid:/usr/local/bin/$b" "$tmp/$b" >/dev/null 2>&1 || ok=; done
       docker rm "$cid" >/dev/null 2>&1
-      if [ -n "$ok" ] && "$tmp/etcd" --version 2>/dev/null | grep -qx "etcd Version: $ev"; then
+      if [ -n "$ok" ] && is_etcd "$tmp/etcd" "$ev"; then
         for b in etcd etcdctl; do
           dpkg-divert --local --rename --divert "/usr/bin/$b.debian" --add "/usr/bin/$b" >/dev/null
           install -m 0755 "$tmp/$b" "/usr/bin/$b"
@@ -272,7 +280,7 @@ if [ -n "$v6if" ]; then
   v6g=$(ip -6 -o addr show dev "$v6if" scope global 2>/dev/null | awk '$4 ~ /\/64$/ { print $4; exit }')
   if [ -n "$v6g" ]; then
     v6a=$(python3 -c 'import ipaddress, sys; print(ipaddress.ip_interface(sys.argv[1]).network[1])' "$v6g")
-    ip -6 -o addr show dev "$v6if" | grep -q " $v6a/128 " || { ip -6 addr replace "$v6a/128" dev "$v6if" preferred_lft 0 && log "IPv6 $v6a added"; }
+    grep -q " $v6a/128 " <<<"$(ip -6 -o addr show dev "$v6if")" || { ip -6 addr replace "$v6a/128" dev "$v6if" preferred_lft 0 && log "IPv6 $v6a added"; }
   fi
 fi
 
@@ -986,14 +994,17 @@ for u in $(jq -r .etcd_defrag "$n" | tr ',' ' '); do
   if ! ETCDCTL_ENDPOINTS=$all etcdctl endpoint health --cluster >/dev/null 2>&1; then
     echo "zitadel-etcd-defrag: the cluster isn't fully healthy: skipping $u" >&2; rc=1; continue
   fi
-  if ETCDCTL_ENDPOINTS=$all etcdctl get --prefix --keys-only /zitadel-ha/maintenance/zz-reboot- | grep -q .; then
+  held=$(ETCDCTL_ENDPOINTS=$all etcdctl get --prefix --keys-only /zitadel-ha/maintenance/zz-reboot- 2>/dev/null) || held=unknown
+  if [ -n "$held" ]; then
     echo "zitadel-etcd-defrag: a node hasn't come back from its reboot: skipping $u" >&2; rc=1; continue
   fi
-  if ETCDCTL_ENDPOINTS=$all timeout 600 etcdctl lock --ttl=60 /zitadel-ha/maintenance \
-       etcdctl --endpoints="$u" --command-timeout=60s defrag >/dev/null 2>&1; then
+  # The member and the timeout go by environment: etcdctl lock reads a
+  # --flag after the command as its own and refuses to run.
+  if out=$(ETCDCTL_ENDPOINTS=$all timeout 600 etcdctl lock --ttl=60 /zitadel-ha/maintenance \
+       env ETCDCTL_ENDPOINTS="$u" ETCDCTL_COMMAND_TIMEOUT=60s etcdctl defrag 2>&1); then
     echo "zitadel-etcd-defrag: $u defragmented"
   else
-    echo "zitadel-etcd-defrag: $u: defrag failed or the maintenance lock is busy" >&2; rc=1
+    echo "zitadel-etcd-defrag: $u: defrag failed or the maintenance lock is busy: $(tail -n 1 <<<"$out" | cut -c1-300)" >&2; rc=1
   fi
 done
 exit $rc
@@ -1053,7 +1064,7 @@ fi
 # logged and retried next run, never a failed run.
 if [ "$(j logs_enabled)" = true ]; then
   vv=$(j vector.version) vs=$(j vector.sha256)
-  if ! vector --version 2>/dev/null | grep -q "^vector $vv "; then
+  if ! grep -q "^vector $vv " <<<"$(vector --version 2>/dev/null)"; then
     if curl -fsSL -o "$tmp/vector.deb" "https://github.com/vectordotdev/vector/releases/download/v$vv/vector_$vv-1_amd64.deb" &&
        echo "$vs  $tmp/vector.deb" | sha256sum -c --quiet - && dpkg --force-confold -i "$tmp/vector.deb" >/dev/null; then
       log "vector $vv installed"

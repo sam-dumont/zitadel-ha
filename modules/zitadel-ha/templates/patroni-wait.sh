@@ -57,8 +57,11 @@ case "${1:-}" in
 --watchdog)
   s=/run/zitadel-ha/patroni-404-since
   install -d -m 0755 /run/zitadel-ha
+  # Read whole, then searched: under pipefail a grep -q that leaves early
+  # reads as "no 404" and resets the count.
+  recent=$(journalctl -u patroni-zitadel --since -75s -o cat --no-pager 2>/dev/null)
   if ! systemctl is-active --quiet patroni-zitadel ||
-    ! journalctl -u patroni-zitadel --since -75s -o cat --no-pager 2>/dev/null | grep -q '404 page not found'; then
+    ! grep -q '404 page not found' <<<"$recent"; then
     rm -f "$s"; exit 0
   fi
   [ -s "$s" ] || { date +%s > "$s"; exit 0; }
